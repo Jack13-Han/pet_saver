@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -10,6 +10,7 @@ import {
   Star,
   RotateCw,
   Camera,
+  ScanLine,
 } from "lucide-react";
 import {
   dashboard as dashboardApi,
@@ -19,6 +20,7 @@ import {
   targets as targetApi,
 } from "../api.js";
 import { useAuth } from "../context/AuthContext.jsx";
+import { realOCR } from "./ReceiptScanner.jsx";
 
 import catIdle from "../assets/pets/cat_idle.png";
 import catHappy from "../assets/pets/cat_happy.png";
@@ -58,10 +60,35 @@ export default function Dashboard() {
   const [saveAmount, setSaveAmount] = useState("");
   const [transactionType, setTransactionType] = useState("deposit");
   const [transactionCategory, setTransactionCategory] = useState("General");
+  const [transactionNote, setTransactionNote] = useState("");
+  const [isScanning, setIsScanning] = useState(false);
+  const fileInputRef = useRef(null);
   const [goals, setGoals] = useState([]);
   const [selectedGoal, setSelectedGoal] = useState("");
   const { updateUser } = useAuth();
   const navigate = useNavigate();
+
+  const handleReceiptUpload = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    setIsScanning(true);
+    try {
+      showToast("Scanning receipt via AI...", "success");
+      const result = await realOCR(file);
+      setSaveAmount(result.total_price.toString());
+      setTransactionCategory(result.category || "Shopping");
+      setTransactionNote(result.shop_name || "Quick Save");
+      setTransactionType("withdrawal"); // Receipts are usually expenses
+      showToast(`Scanned! ¥${result.total_price} at ${result.shop_name}`);
+    } catch (err) {
+      console.error(err);
+      showToast("Failed to scan receipt", "error");
+    } finally {
+      setIsScanning(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
   const target = data?.activeTarget;
   const progress = target?.progress || 0;
   const quickSaveDate = new Date().toLocaleString("en-US", {
@@ -160,7 +187,7 @@ export default function Dashboard() {
         target_id: data.activeTarget.id,
         amount: numAmount,
         type,
-        note: `${transactionCategory} · ${
+        note: transactionNote ? `${transactionCategory} · ${transactionNote}` : `${transactionCategory} · ${
           type === "deposit" ? "Daily savings" : "Expense deduction"
         }`,
         date: new Date().toISOString().split("T")[0],
@@ -221,7 +248,7 @@ export default function Dashboard() {
   const handleQuickSave = async () => {
     setShowSaveModal(true);
     setSaveAmount("");
-    setTransactionType("deposit");
+    setTransactionType("withdrawal");
     setTransactionCategory("General");
   };
 
@@ -725,8 +752,16 @@ export default function Dashboard() {
                       </select>
                     </div>
 
+                    <input
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      ref={fileInputRef}
+                      style={{ display: "none" }}
+                      onChange={handleReceiptUpload}
+                    />
                     <div
-                      className="flex items-center justify-between rounded-2xl border border-slate-200 px-4 py-4 text-sm font-semibold text-slate-500"
+                      className="flex items-center justify-between rounded-2xl border border-slate-200 px-4 py-4 text-sm font-semibold text-slate-500 cursor-pointer hover:bg-slate-50 transition"
                       style={{
                         display: "flex",
                         alignItems: "center",
@@ -738,9 +773,18 @@ export default function Dashboard() {
                         fontWeight: 600,
                         color: "#6b7280",
                       }}
+                      onClick={() => !isScanning && fileInputRef.current?.click()}
                     >
-                      <span>Description</span>
-                      <Camera size={16} className="text-slate-400" />
+                      <span>
+                        {isScanning
+                          ? "Scanning receipt..."
+                          : transactionNote || "Scan Receipt (Auto-fill)"}
+                      </span>
+                      {isScanning ? (
+                        <ScanLine size={16} className="text-emerald-500 animate-pulse" />
+                      ) : (
+                        <Camera size={16} className="text-slate-400" />
+                      )}
                     </div>
 
                     <div
