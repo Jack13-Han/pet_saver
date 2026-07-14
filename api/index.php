@@ -114,7 +114,7 @@ set_exception_handler(function (Throwable $e) use ($pdo) {
     exit();
 });
 
-ensureUserPrivacyColumns($pdo);
+ensureUserProfileColumns($pdo);
 ensureFinanceFeatureTables($pdo);
 
 $method = $_SERVER['REQUEST_METHOD'];
@@ -232,9 +232,33 @@ if ($path === 'auth/login' && $method === 'POST') {
     ]);
 }
 
+if ($path === 'auth/change-password' && $method === 'POST') {
+    $username = trim($input['username'] ?? '');
+    $currentPassword = $input['current_password'] ?? '';
+    $newPassword = $input['new_password'] ?? '';
+
+    if (strlen($username) < 3 || strlen($currentPassword) < 6 || strlen($newPassword) < 6) {
+        errorResponse('Username, current password, and new password of at least 6 characters are required');
+    }
+
+    $stmt = $pdo->prepare("SELECT id, password_hash FROM users WHERE username = ?");
+    $stmt->execute([$username]);
+    $targetUser = $stmt->fetch();
+
+    if (!$targetUser || !password_verify($currentPassword, $targetUser['password_hash'])) {
+        errorResponse('Invalid credentials', 401);
+    }
+
+    $newHash = password_hash($newPassword, PASSWORD_BCRYPT);
+    $stmt = $pdo->prepare("UPDATE users SET password_hash = ? WHERE id = ?");
+    $stmt->execute([$newHash, $targetUser['id']]);
+
+    successResponse(null, 'Password updated');
+}
+
 // PROTECTED ROUTES
 $user = getAuthUser();
-if (!$user && !in_array($path, ['auth/login', 'auth/register'])) {
+if (!$user && !in_array($path, ['auth/login', 'auth/register', 'auth/change-password'])) {
     errorResponse('Unauthorized', 401);
 }
 $userId = $user['sub'] ?? null;
@@ -261,6 +285,8 @@ if ($path === 'user' && $method === 'GET') {
         streak_days,
         total_saved,
         total_targets_completed,
+        COALESCE(profile_image, '') AS profile_image,
+        COALESCE(bio, '') AS bio,
         COALESCE(public_profile, 0) AS public_profile,
         COALESCE(show_on_leaderboard, 1) AS show_on_leaderboard
     FROM users
@@ -292,6 +318,28 @@ if ($path === 'user' && $method === 'PUT') {
         $params[] = $email;
     }
 
+    if (array_key_exists('profile_image', $input)) {
+        $profileImage = trim($input['profile_image'] ?? '');
+        if ($profileImage !== '' && !preg_match('/^data:image\/(jpeg|jpg|png|webp);base64,/i', $profileImage)) {
+            errorResponse('Invalid profile image');
+        }
+        if (strlen($profileImage) > 1200000) {
+            errorResponse('Profile image is too large');
+        }
+        $updates[] = 'profile_image = ?';
+        $params[] = $profileImage;
+    }
+
+    if (array_key_exists('bio', $input)) {
+        $bio = trim($input['bio'] ?? '');
+        $bioLength = function_exists('mb_strlen') ? mb_strlen($bio) : strlen($bio);
+        if ($bioLength > 280) {
+            errorResponse('Bio must be 280 characters or less');
+        }
+        $updates[] = 'bio = ?';
+        $params[] = $bio;
+    }
+
     if (array_key_exists('public_profile', $input)) {
         $updates[] = 'public_profile = ?';
         $params[] = !empty($input['public_profile']) ? 1 : 0;
@@ -320,6 +368,8 @@ if ($path === 'user' && $method === 'PUT') {
             streak_days,
             total_saved,
             total_targets_completed,
+            COALESCE(profile_image, '') AS profile_image,
+            COALESCE(bio, '') AS bio,
             COALESCE(public_profile, 0) AS public_profile,
             COALESCE(show_on_leaderboard, 1) AS show_on_leaderboard
         FROM users
@@ -328,6 +378,20 @@ if ($path === 'user' && $method === 'PUT') {
     $stmt->execute([$userId]);
 
     successResponse($stmt->fetch(), 'Settings updated');
+}
+
+if ($path === 'user/password' && $method === 'PUT') {
+    $newPassword = $input['new_password'] ?? '';
+
+    if (strlen($newPassword) < 6) {
+        errorResponse('New password must be at least 6 characters');
+    }
+
+    $newHash = password_hash($newPassword, PASSWORD_BCRYPT);
+    $stmt = $pdo->prepare("UPDATE users SET password_hash = ? WHERE id = ?");
+    $stmt->execute([$newHash, $userId]);
+
+    successResponse(null, 'Password updated');
 }
 
 if ($path === 'user/active-target' && $method === 'POST') {
@@ -1069,13 +1133,69 @@ if ($path === 'shop/buy' && $method === 'POST') {
     $userCoins = $stmt->fetchColumn();
     if ($userCoins < $item['price']) errorResponse('Not enough coins');
 
+    try {
+        $pdo->beginTransaction();
+
+        $deduct = $pdo->prepare("UPDATE users SET coins = coins - ? WHERE id = ? AND coins >= ?");
+        $deduct->execute([$item['price'], $userId, $item['price']]);
+        if ($deduct->rowCount() !== 1) {
+            $pdo->rollBack();
+            errorResponse('Not enough coins');
+        }
+
+        $pdo->prepare("INSERT INTO inventory (user_id, accessory_id, target_id) VALUES (?, ?, ?)")->execute([$userId, $accessoryId, $targetId ?: null]);
+        $pdo->prepare("UPDATE achievements SET progress = progress + 1 WHERE user_id = ? AND title = 'Shopaholic'")->execute([$userId]);
+        checkAchievements($pdo, $userId);
+
+        $balanceStmt = $pdo->prepare("SELECT coins FROM users WHERE id = ?");
+        $balanceStmt->execute([$userId]);
+        $remainingCoins = (int)$balanceStmt->fetchColumn();
+
+        $pdo->commit();
+        successResponse(['coins' => $remainingCoins], 'Purchase successful!');
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        errorResponse('Purchase failed', 500);
+    }
+}
+
+if ($path === 'shop/sell' && $method === 'POST') {
+    ensureAvatarShopItems($pdo);
+    $accessoryId = intval($input['accessory_id'] ?? 0);
+
+    $stmt = $pdo->prepare("SELECT * FROM accessories WHERE id = ?");
+    $stmt->execute([$accessoryId]);
+    $item = $stmt->fetch();
+    if (!$item) errorResponse('Item not found');
+    if (!in_array($item['name'], avatarUnlockNames(), true)) {
+        errorResponse('This item cannot be sold');
+    }
+
+    $stmt = $pdo->prepare("SELECT id FROM inventory WHERE user_id = ? AND accessory_id = ? AND target_id IS NULL LIMIT 1");
+    $stmt->execute([$userId, $accessoryId]);
+    $inventoryItem = $stmt->fetch();
+    if (!$inventoryItem) errorResponse('Item not owned', 404);
+
+    $avatarType = avatarUnlockTypeForName($item['name']);
+    if ($avatarType) {
+        $stmt = $pdo->prepare("SELECT id FROM targets WHERE user_id = ? AND avatar_type = ? AND status = 'active' LIMIT 1");
+        $stmt->execute([$userId, $avatarType]);
+        if ($stmt->fetch()) {
+            errorResponse('This avatar is used by an active goal');
+        }
+    }
+
+    $refund = max(1, (int)floor(((int)$item['price']) / 2));
+
     $pdo->beginTransaction();
-    $pdo->prepare("UPDATE users SET coins = coins - ? WHERE id = ?")->execute([$item['price'], $userId]);
-    $pdo->prepare("INSERT INTO inventory (user_id, accessory_id, target_id) VALUES (?, ?, ?)")->execute([$userId, $accessoryId, $targetId ?: null]);
-    $pdo->prepare("UPDATE achievements SET progress = progress + 1 WHERE user_id = ? AND title = 'Shopaholic'")->execute([$userId]);
-    checkAchievements($pdo, $userId);
+    $pdo->prepare("DELETE FROM inventory WHERE id = ? AND user_id = ?")->execute([$inventoryItem['id'], $userId]);
+    $pdo->prepare("UPDATE users SET coins = coins + ? WHERE id = ?")->execute([$refund, $userId]);
+    $stmt = $pdo->prepare("SELECT coins FROM users WHERE id = ?");
+    $stmt->execute([$userId]);
+    $updatedCoins = (int)$stmt->fetchColumn();
     $pdo->commit();
-    successResponse(null, 'Purchase successful!');
+
+    successResponse(['refund' => $refund, 'coins' => $updatedCoins], 'Item sold');
 }
 
 if ($path === 'inventory' && $method === 'GET') {
@@ -1165,7 +1285,7 @@ if ($path === 'receipts' && $method === 'GET') {
 }
 
 if ($path === 'rankings' && $method === 'GET') {
-    $stmt = $pdo->query("SELECT id, username, `rank`, total_targets_completed, total_saved, coins, CASE WHEN `rank` = 'Platinum' THEN 5 WHEN `rank` = 'Diamond' THEN 4 WHEN `rank` = 'Gold' THEN 3 WHEN `rank` = 'Silver' THEN 2 ELSE 1 END as rank_value FROM users WHERE COALESCE(show_on_leaderboard, 1) = 1 ORDER BY rank_value DESC, total_targets_completed DESC, total_saved DESC LIMIT 50");
+    $stmt = $pdo->query("SELECT id, username, COALESCE(profile_image, '') AS profile_image, `rank`, total_targets_completed, total_saved, coins, CASE WHEN `rank` = 'Platinum' THEN 5 WHEN `rank` = 'Diamond' THEN 4 WHEN `rank` = 'Gold' THEN 3 WHEN `rank` = 'Silver' THEN 2 ELSE 1 END as rank_value FROM users WHERE COALESCE(show_on_leaderboard, 1) = 1 ORDER BY rank_value DESC, total_targets_completed DESC, total_saved DESC LIMIT 50");
     successResponse($stmt->fetchAll());
 }
 
@@ -1229,7 +1349,8 @@ if ($path === 'finance/overview' && $method === 'GET') {
 }
 
 if ($path === 'finance/weekly-report' && $method === 'GET') {
-    successResponse(getWeeklyFinanceReport($pdo, $userId));
+    $language = $_GET['language'] ?? 'en';
+    successResponse(getWeeklyFinanceReport($pdo, $userId, $language));
 }
 
 if ($path === 'finance/export' && $method === 'GET') {
@@ -1955,10 +2076,10 @@ function finalizeReachedTargets($pdo, $userId)
     ")->execute([$userId]);
 }
 
-function ensureUserPrivacyColumns($pdo)
+function ensureUserProfileColumns($pdo)
 {
     try {
-        $pdo->query("SELECT public_profile, show_on_leaderboard FROM users LIMIT 1");
+        $pdo->query("SELECT public_profile, show_on_leaderboard, profile_image, bio FROM users LIMIT 1");
     } catch (PDOException $e) {
         try {
             $pdo->exec("ALTER TABLE users ADD COLUMN public_profile TINYINT(1) NOT NULL DEFAULT 0");
@@ -1967,6 +2088,16 @@ function ensureUserPrivacyColumns($pdo)
 
         try {
             $pdo->exec("ALTER TABLE users ADD COLUMN show_on_leaderboard TINYINT(1) NOT NULL DEFAULT 1");
+        } catch (PDOException $ignored) {
+        }
+
+        try {
+            $pdo->exec("ALTER TABLE users ADD COLUMN profile_image MEDIUMTEXT NULL");
+        } catch (PDOException $ignored) {
+        }
+
+        try {
+            $pdo->exec("ALTER TABLE users ADD COLUMN bio VARCHAR(280) NOT NULL DEFAULT ''");
         } catch (PDOException $ignored) {
         }
     }
@@ -2411,7 +2542,7 @@ function checkAchievements($pdo, $userId)
     ")->execute([$userId]);
 }
 
-function getWeeklyFinanceReport($pdo, $userId) {
+function getWeeklyFinanceReport($pdo, $userId, $language = 'en') {
     $sevenDaysAgo = date('Y-m-d', strtotime('-7 days'));
     $today = date('Y-m-d');
     
@@ -2481,17 +2612,44 @@ function getWeeklyFinanceReport($pdo, $userId) {
         $apiKey = GEMINI_API_KEY;
     }
 
-    if ($apiKey === '') {
-        return [
-            'report' => "Weekly analysis report generation failed: Gemini API key is missing."
-        ];
-    }
-
     $petName = $activeTarget ? $activeTarget['avatar_name'] : 'Mochi';
     $petType = $activeTarget ? $activeTarget['avatar_type'] : 'dog';
     $targetName = $activeTarget ? $activeTarget['name'] : 'None';
-    $targetAmount = $activeTarget ? $activeTarget['target_amount'] : 0;
-    $currentAmount = $activeTarget ? $activeTarget['current_amount'] : 0;
+    $targetAmount = $activeTarget ? (float)$activeTarget['target_amount'] : 0;
+    $currentAmount = $activeTarget ? (float)$activeTarget['current_amount'] : 0;
+
+    if ($apiKey === '') {
+        $net = $weeklySavings - $weeklySpending;
+        $goalProgress = $targetAmount > 0 ? min(100, round(($currentAmount / $targetAmount) * 100)) : 0;
+        $nextStep = $weeklySpending > $weeklySavings
+            ? "Try reducing " . ($topCategory !== 'None' ? $topCategory : 'non-essential') . " spending next week and move the difference into savings."
+            : "Your savings are keeping pace with your spending. Keep the momentum going with one small deposit next week.";
+
+        return [
+            'report' => "## Weekly Summary\n"
+                . "- **Saved:** Yen " . number_format($weeklySavings) . "\n"
+                . "- **Spent:** Yen " . number_format($weeklySpending) . "\n"
+                . "- **Net:** " . ($net >= 0 ? "+" : "-") . "Yen " . number_format(abs($net)) . "\n"
+                . "- **Top spending category:** " . $topCategory . " (Yen " . number_format($topCategoryTotal) . ")\n\n"
+                . "## Goal Check\n"
+                . ($targetAmount > 0
+                    ? "- **" . $targetName . ":** " . $goalProgress . "% complete.\n"
+                    : "- No active savings goal yet. Create one to start tracking progress.\n")
+                . "- " . $petName . " is cheering you on!\n\n"
+                . "## Recommended Next Step\n"
+                . "- " . $nextStep,
+            'generated_by' => 'local'
+        ];
+    }
+
+    $reportLanguages = [
+        'en' => 'English',
+        'ja' => 'Japanese',
+        'my' => 'Burmese (Myanmar)',
+        'zh' => 'Simplified Chinese',
+        'ko' => 'Korean'
+    ];
+    $reportLanguage = $reportLanguages[$language] ?? 'English';
 
     $prompt = "You are a financial advisor and virtual companion pet coach. Analyze the user's transaction data for the past 7 days:
 - User total savings this week: Yen " . number_format($weeklySavings) . "
@@ -2501,7 +2659,7 @@ function getWeeklyFinanceReport($pdo, $userId) {
 - Virtual Pet Companion: " . $petName . " (Type: " . $petType . ")
 - Recent transactions list:\n" . ($txSummary ?: "No transactions recorded this week.") . "
 
-Provide a Weekly Financial Analysis Report in Burmese language. Keep it very engaging, friendly, and structured. 
+Provide a Weekly Financial Analysis Report in " . $reportLanguage . ". Keep it very engaging, friendly, and structured.
 Use bullet points, relevant emojis, and bold headers. 
 Mention the virtual pet by name (" . $petName . ") and describe how the user's spending/saving habits might impact the pet's feelings or goals (e.g., if savings are high, " . $petName . " is excited and happy; if spending is high or goal progress is stalled, suggest minor adjustments to cheer up " . $petName . ").
 Keep the total response under 250 words.";

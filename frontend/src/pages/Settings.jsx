@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { motion } from 'framer-motion'
-import { User, Bell, Shield, Palette, LogOut, Save } from 'lucide-react'
+import { User, Bell, Shield, Palette, LogOut, Save, Camera, Trash2 } from 'lucide-react'
+import { user as userApi } from '../api.js'
 import { useAuth } from '../context/AuthContext.jsx'
 import { useLanguage } from '../i18n.jsx'
 
@@ -8,14 +9,26 @@ export default function Settings() {
   const { user, logout, updateUser } = useAuth()
   const { language, setLanguage, languages } = useLanguage()
   const [activeTab, setActiveTab] = useState('profile')
-  const [form, setForm] = useState({ username: user?.username || '', email: user?.email || '' })
+  const [form, setForm] = useState({
+    username: user?.username || '',
+    email: user?.email || '',
+    profile_image: user?.profile_image || '',
+    bio: user?.bio || '',
+  })
   const [privacy, setPrivacy] = useState({
     public_profile: Boolean(Number(user?.public_profile ?? 0)),
     show_on_leaderboard: Boolean(Number(user?.show_on_leaderboard ?? 1)),
     share_achievements: true,
   })
   const [saving, setSaving] = useState(false)
+  const [savingPassword, setSavingPassword] = useState(false)
+  const [showPasswordForm, setShowPasswordForm] = useState(false)
+  const [passwordForm, setPasswordForm] = useState({
+    new_password: '',
+    confirm_password: '',
+  })
   const [darkMode, setDarkMode] = useState(() => localStorage.getItem('theme') === 'dark')
+  const profileInputRef = useRef(null)
 
   useEffect(() => {
     if (darkMode) {
@@ -28,7 +41,12 @@ export default function Settings() {
   }, [darkMode])
 
   useEffect(() => {
-    setForm({ username: user?.username || '', email: user?.email || '' })
+    setForm({
+      username: user?.username || '',
+      email: user?.email || '',
+      profile_image: user?.profile_image || '',
+      bio: user?.bio || '',
+    })
     setPrivacy(prev => ({
       ...prev,
       public_profile: Boolean(Number(user?.public_profile ?? 0)),
@@ -39,7 +57,10 @@ export default function Settings() {
   const handleSave = async () => {
     setSaving(true)
     try {
-      await updateUser(form)
+      await updateUser({
+        ...form,
+        bio: form.bio.trim(),
+      })
       alert('Settings saved!')
     } catch (err) {
       console.error(err)
@@ -47,6 +68,29 @@ export default function Settings() {
     } finally {
       setSaving(false)
     }
+  }
+
+  const handleProfileImageChange = (event) => {
+    const file = event.target.files?.[0]
+    if (!file || !file.type.startsWith('image/')) return
+
+    const reader = new FileReader()
+    reader.onload = () => {
+      const image = new Image()
+      image.onload = () => {
+        const maxSize = 512
+        const ratio = Math.min(1, maxSize / Math.max(image.width, image.height))
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.max(1, Math.round(image.width * ratio))
+        canvas.height = Math.max(1, Math.round(image.height * ratio))
+        const context = canvas.getContext('2d')
+        context.drawImage(image, 0, 0, canvas.width, canvas.height)
+        setForm(prev => ({ ...prev, profile_image: canvas.toDataURL('image/jpeg', 0.86) }))
+      }
+      image.src = reader.result
+    }
+    reader.readAsDataURL(file)
+    event.target.value = ''
   }
 
   const updatePrivacy = async (key, value) => {
@@ -62,6 +106,35 @@ export default function Settings() {
       console.error(err)
       setPrivacy(previous)
       alert(err.message || 'Failed to save privacy setting')
+    }
+  }
+
+  const handlePasswordChange = async (event) => {
+    event.preventDefault()
+
+    if (passwordForm.new_password.length < 6) {
+      alert('New password must be at least 6 characters')
+      return
+    }
+
+    if (passwordForm.new_password !== passwordForm.confirm_password) {
+      alert('New passwords do not match')
+      return
+    }
+
+    setSavingPassword(true)
+    try {
+      await userApi.changePassword({
+        new_password: passwordForm.new_password,
+      })
+      setPasswordForm({ new_password: '', confirm_password: '' })
+      setShowPasswordForm(false)
+      alert('Password changed!')
+    } catch (err) {
+      console.error(err)
+      alert(err.message || 'Failed to change password')
+    } finally {
+      setSavingPassword(false)
     }
   }
 
@@ -91,7 +164,7 @@ export default function Settings() {
               </button>
             ))}
           </div>
-          <button onClick={logout} className="settings-logout">
+          <button onClick={logout} className="settings-logout settings-logout-desktop">
             <LogOut size={18} /><span>Logout</span>
           </button>
         </nav>
@@ -101,16 +174,56 @@ export default function Settings() {
             <div className="card settings-panel">
               <h3 className="settings-panel-title">Profile Information</h3>
               <div className="settings-profile-summary">
-                <div className="settings-profile-avatar"><User size={34} /></div>
+                <div className="settings-profile-avatar">
+                  {form.profile_image ? (
+                    <img src={form.profile_image} alt="Profile" className="settings-profile-avatar-img" />
+                  ) : (
+                    <User size={34} />
+                  )}
+                  <button
+                    type="button"
+                    className="settings-profile-edit"
+                    onClick={() => profileInputRef.current?.click()}
+                    aria-label="Edit profile photo"
+                  >
+                    <Camera size={14} />
+                  </button>
+                </div>
                 <div className="settings-profile-copy">
                   <div className="settings-profile-name">{user?.username}</div>
                   <div className="settings-profile-email">{user?.email}</div>
+                  {form.bio && <div className="settings-profile-bio">{form.bio}</div>}
                   <div style={{ marginTop: 4 }}>
                     <span className={`ranking-rank-badge ${user?.rank}`}>{user?.rank}</span>
                   </div>
                 </div>
               </div>
+              <input
+                ref={profileInputRef}
+                type="file"
+                accept="image/*"
+                className="settings-profile-file"
+                onChange={handleProfileImageChange}
+              />
               <div className="settings-form">
+                <div className="settings-profile-photo-actions">
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => profileInputRef.current?.click()}
+                  >
+                    <Camera size={18} /> Edit Profile Photo
+                  </button>
+                  {form.profile_image && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => setForm(prev => ({ ...prev, profile_image: '' }))}
+                    >
+                      <Trash2 size={18} /> Remove
+                    </button>
+                  )}
+                </div>
                 <div className="form-group">
                   <label>Username</label>
                   <input className="form-input" value={form.username} onChange={e => setForm({...form, username: e.target.value})} />
@@ -119,8 +232,22 @@ export default function Settings() {
                   <label>Email</label>
                   <input className="form-input" type="email" value={form.email} onChange={e => setForm({...form, email: e.target.value})} />
                 </div>
+                <div className="form-group">
+                  <label>Bio</label>
+                  <textarea
+                    className="form-input settings-bio-input"
+                    value={form.bio}
+                    maxLength={280}
+                    onChange={e => setForm({...form, bio: e.target.value})}
+                    placeholder="Write a short profile bio"
+                  />
+                  <div className="settings-bio-count">{form.bio.length}/280</div>
+                </div>
                 <button className="btn btn-primary settings-save" onClick={handleSave} disabled={saving}>
                   <Save size={18} /> {saving ? 'Saving...' : 'Save Changes'}
+                </button>
+                <button type="button" onClick={logout} className="settings-logout settings-logout-mobile">
+                  <LogOut size={18} /><span>Logout</span>
                 </button>
               </div>
             </div>
@@ -167,8 +294,54 @@ export default function Settings() {
                   </div>
                 ))}
                 <div className="settings-danger-action">
-                  <button className="btn btn-danger"><Shield size={18} /> Change Password</button>
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    onClick={() => setShowPasswordForm(prev => !prev)}
+                  >
+                    <Shield size={18} /> Change Password
+                  </button>
                 </div>
+                {showPasswordForm && (
+                  <form className="settings-password-form" onSubmit={handlePasswordChange}>
+                    <div className="form-group">
+                      <label>New Password</label>
+                      <input
+                        className="form-input"
+                        type="password"
+                        value={passwordForm.new_password}
+                        onChange={e => setPasswordForm({...passwordForm, new_password: e.target.value})}
+                        autoComplete="new-password"
+                      />
+                    </div>
+                    <div className="form-group">
+                      <label>Confirm New Password</label>
+                      <input
+                        className="form-input"
+                        type="password"
+                        value={passwordForm.confirm_password}
+                        onChange={e => setPasswordForm({...passwordForm, confirm_password: e.target.value})}
+                        autoComplete="new-password"
+                      />
+                    </div>
+                    <div className="settings-password-actions">
+                      <button type="submit" className="btn btn-primary" disabled={savingPassword}>
+                        <Save size={18} /> {savingPassword ? 'Saving...' : 'Save Password'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        disabled={savingPassword}
+                        onClick={() => {
+                          setShowPasswordForm(false)
+                          setPasswordForm({ new_password: '', confirm_password: '' })
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                )}
               </div>
             </div>
           )}

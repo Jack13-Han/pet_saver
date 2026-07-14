@@ -12,8 +12,11 @@ export default function Shop() {
   const [items, setItems] = useState([])
   const [loading, setLoading] = useState(true)
   const [purchasing, setPurchasing] = useState(null)
-  const [notice, setNotice] = useState(null)
+  const [selling, setSelling] = useState(null)
   const [previewItem, setPreviewItem] = useState(null)
+  const [notice, setNotice] = useState(null)
+  const [confirmItem, setConfirmItem] = useState(null)
+  const [sellConfirmItem, setSellConfirmItem] = useState(null)
   const { user, updateUser } = useAuth()
 
   useEffect(() => { loadData() }, [])
@@ -31,7 +34,7 @@ export default function Shop() {
     finally { setLoading(false) }
   }
 
-  const handleBuy = async (item) => {
+  const handleBuy = (item) => {
     if (purchasing) return
     if (item.owned) return
     if ((user?.coins || 0) < item.price) {
@@ -42,16 +45,31 @@ export default function Shop() {
       })
       return
     }
+    setConfirmItem(item)
+  }
+
+  const handleSell = (item) => {
+    if (purchasing || selling) return
+    if (!item.owned) return
+    setSellConfirmItem(item)
+  }
+
+  const confirmPurchase = async () => {
+    if (!confirmItem || purchasing) return
+    const item = confirmItem
     setPurchasing(item.id)
     try {
-      await shopApi.buy(item.id)
-      updateUser({ coins: user.coins - item.price })
+      const response = await shopApi.buy(item.id)
+      const remainingCoins = Number(response.data?.coins)
+      if (!Number.isFinite(remainingCoins)) throw new Error('Updated coin balance was not returned')
+      await updateUser({ coins: remainingCoins })
       setNotice({
         type: 'success',
         title: 'Congratulations!',
         message: `You've unlocked a new avatar: ${item.name}.`,
       })
       await loadData()
+      setConfirmItem(null)
     } catch (err) {
       setNotice({
         type: 'error',
@@ -60,6 +78,33 @@ export default function Shop() {
       })
     }
     finally { setPurchasing(null) }
+  }
+
+  const confirmSale = async () => {
+    if (!sellConfirmItem || selling) return
+    const item = sellConfirmItem
+    const estimatedRefund = Math.max(1, Math.floor(Number(item.price || 0) / 2))
+    setSelling(item.id)
+    try {
+      const res = await shopApi.sell(item.id)
+      const refund = Number(res.data?.refund ?? estimatedRefund)
+      const updatedCoins = Number(res.data?.coins ?? Number(user?.coins || 0) + refund)
+      updateUser({ coins: updatedCoins })
+      setSellConfirmItem(null)
+      setNotice({
+        type: 'success',
+        title: 'Avatar sold',
+        message: `You sold ${item.name} and received ${refund.toLocaleString()} coins.`,
+      })
+      await loadData()
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        title: 'Sale failed',
+        message: err.message || 'Please try again.',
+      })
+    }
+    finally { setSelling(null) }
   }
 
   const avatarItems = items.filter(item => item.category === 'avatar' && item.avatar_type)
@@ -103,6 +148,55 @@ export default function Shop() {
         )}
       </AnimatePresence>
 
+      <AnimatePresence>
+        {sellConfirmItem && (
+          <motion.div
+            className="modal-overlay"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setSellConfirmItem(null)}
+          >
+            <motion.div
+              className="delete-confirm-modal"
+              initial={{ scale: 0.92, y: 24 }}
+              animate={{ scale: 1, y: 0 }}
+              exit={{ scale: 0.92, y: 24 }}
+              onClick={(event) => event.stopPropagation()}
+            >
+              <div className="delete-confirm-box">
+                <button className="modal-close delete-confirm-close" onClick={() => setSellConfirmItem(null)} aria-label="Close">
+                  <X size={18} />
+                </button>
+                <div style={{ fontSize: 46, marginBottom: 8 }}>{getItemIcon(sellConfirmItem)}</div>
+                <h3>Sell this avatar?</h3>
+                <p>
+                  You will receive {Math.max(1, Math.floor(Number(sellConfirmItem.price || 0) / 2)).toLocaleString()} coins.
+                </p>
+                <div className="delete-confirm-actions">
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => setSellConfirmItem(null)}
+                    disabled={selling === sellConfirmItem.id}
+                  >
+                    No
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    onClick={confirmSale}
+                    disabled={selling === sellConfirmItem.id}
+                  >
+                    {selling === sellConfirmItem.id ? 'Selling...' : 'Sell'}
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       <div className="page-header">
         <div className="page-title">
           <h2>Shop 🛒</h2>
@@ -118,7 +212,7 @@ export default function Shop() {
         <AnimatePresence>
           {avatarItems.map((item, i) => (
             <motion.div key={item.id} className={`shop-item ${item.owned ? 'owned' : ''}`}
-              initial={{ opacity: 0, scale: 0.9 }} animate={{ opacity: 1, scale: 1 }} transition={{ delay: i * 0.05 }} onClick={() => handleBuy(item)}>
+              initial={{ opacity: 0, scale: 0.9 }} animate={{ opacity: 1, scale: 1 }} transition={{ delay: i * 0.05 }}>
               {item.owned && <div className="shop-item-owned-badge">Owned</div>}
               <span className="shop-item-icon">{getItemIcon(item)}</span>
               <div className="shop-item-name">{item.name}</div>
@@ -136,8 +230,23 @@ export default function Shop() {
               </button>
               {!item.owned && (
                 <button className="btn btn-primary" style={{ marginTop: 12, padding: '8px 16px', fontSize: 13, width: '100%' }}
-                  disabled={purchasing === item.id}>
+                  onClick={() => handleBuy(item)}
+                  disabled={purchasing === item.id || user?.coins < item.price}>
                   {purchasing === item.id ? 'Buying...' : user?.coins < item.price ? <><Lock size={14} /> Need coins</> : 'Buy'}
+                </button>
+              )}
+              {item.owned && (
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  style={{ marginTop: 12, padding: '8px 16px', fontSize: 13, width: '100%' }}
+                  disabled={selling === item.id}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    handleSell(item)
+                  }}
+                >
+                  {selling === item.id ? 'Selling...' : `Sell +${Math.max(1, Math.floor(Number(item.price || 0) / 2))}`}
                 </button>
               )}
             </motion.div>
@@ -178,6 +287,61 @@ export default function Shop() {
               </div>
               <p>This is how the avatar moves on Home.</p>
               <div className="shop-preview-price">🪙 {previewItem.price} Coins</div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {confirmItem && (
+          <motion.div
+            className="modal-overlay"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => purchasing === null && setConfirmItem(null)}
+          >
+            <motion.div
+              className="shop-purchase-modal"
+              initial={{ opacity: 0, scale: 0.92, y: 20 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.92, y: 20 }}
+              onClick={(event) => event.stopPropagation()}
+            >
+              <button
+                type="button"
+                className="shop-preview-close"
+                onClick={() => setConfirmItem(null)}
+                disabled={purchasing !== null}
+                aria-label="Cancel purchase"
+              >
+                <X size={18} />
+              </button>
+              <div className="shop-purchase-icon">{getItemIcon(confirmItem)}</div>
+              <h3>Confirm Purchase</h3>
+              <p>Are you sure you want to unlock <strong>{confirmItem.name}</strong>?</p>
+              <div className="shop-purchase-summary">
+                <div><span>Price</span><strong><Coins size={16} /> {confirmItem.price}</strong></div>
+                <div><span>Balance after purchase</span><strong>{Math.max(0, Number(user?.coins || 0) - Number(confirmItem.price || 0))} Coins</strong></div>
+              </div>
+              <div className="shop-purchase-actions">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setConfirmItem(null)}
+                  disabled={purchasing !== null}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={confirmPurchase}
+                  disabled={purchasing !== null}
+                >
+                  {purchasing === confirmItem.id ? 'Buying...' : 'Confirm Purchase'}
+                </button>
+              </div>
             </motion.div>
           </motion.div>
         )}

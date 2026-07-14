@@ -70,11 +70,21 @@ export const auth = {
       method: "POST",
       body: { username, email, password },
     }),
+  changePassword: (username, currentPassword, newPassword) =>
+    api("auth/change-password", {
+      method: "POST",
+      body: {
+        username,
+        current_password: currentPassword,
+        new_password: newPassword,
+      },
+    }),
 };
 
 export const user = {
   get: () => api("user"),
   update: (data) => api("user", { method: "PUT", body: data }),
+  changePassword: (data) => api("user/password", { method: "PUT", body: data }),
 
   setActiveTarget: (targetId) =>
     api("user/active-target", {
@@ -127,6 +137,11 @@ export const shop = {
       method: "POST",
       body: { accessory_id: accessoryId, target_id: targetId },
     }),
+  sell: (accessoryId) =>
+    api("shop/sell", {
+      method: "POST",
+      body: { accessory_id: accessoryId },
+    }),
 };
 
 export const inventory = {
@@ -160,7 +175,8 @@ export const recurring = {
 
 export const finance = {
   overview: () => api("finance/overview"),
-  weeklyReport: () => api("finance/weekly-report"),
+  weeklyReport: (language = "en") =>
+    api(`finance/weekly-report?language=${encodeURIComponent(language)}`),
   claimMission: (missionId) =>
     api("missions/claim", { method: "POST", body: { mission_id: missionId } }),
 };
