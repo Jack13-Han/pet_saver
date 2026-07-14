@@ -32,14 +32,19 @@ import {
   avatars as avatarApi,
   user as userApi,
   targets as targetApi,
-  calendar as calendarApi,
   shop as shopApi,
 } from "../api.js";
 import { useAuth } from "../context/AuthContext.jsx";
 import FinanceCalendar from "../components/FinanceCalendar.jsx";
+import GoalCompletionNotice from "../components/GoalCompletionNotice.jsx";
+import GoalMilestoneNotice from "../components/GoalMilestoneNotice.jsx";
+import AchievementUnlockNotice from "../components/AchievementUnlockNotice.jsx";
+import WeeklySummaryNotice from "../components/WeeklySummaryNotice.jsx";
+import { playCoinSound, playCareSound, playFanfareSound, playWarningSound } from "../audioManager.js";
 import { useLanguage } from "../i18n.jsx";
 import { realOCR } from "./ReceiptScanner.jsx";
 import { avatarEmojis, avatarTypes, getPetImageForTarget } from "../petAssets.js";
+import catPlayingAnimation from "../assets/lottie/cat-playing.json";
 import shibaSadAnimation from "../assets/lottie/shiba-sad.json";
 import shoppingAnimation from "../assets/lottie/shopping.json";
 
@@ -62,6 +67,34 @@ const formatDateKey = (date) => {
   const day = String(date.getDate()).padStart(2, "0");
   return `${date.getFullYear()}-${month}-${day}`;
 };
+
+const defaultQuickSaveCategories = [
+  "General",
+  "Pet Saving",
+  "Food",
+  "Shopping",
+  "Transport",
+  "Entertainment",
+  "Bills",
+  "Health",
+  "Other",
+];
+
+const formatAmountInput = (value) => {
+  const [integerPart = "", decimalPart] = String(value || "")
+    .replace(/[^\d.]/g, "")
+    .split(".");
+  const normalizedInteger = integerPart.replace(/^0+(?=\d)/, "");
+  const groupedInteger = normalizedInteger.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+
+  if (decimalPart !== undefined) {
+    return `${groupedInteger || "0"}.${decimalPart.slice(0, 2)}`;
+  }
+
+  return groupedInteger;
+};
+
+const parseAmountInput = (value) => Number(String(value || "").replace(/,/g, ""));
 
 const careActions = [
   { id: "play", icon: "🎾", title: "Play", effect: "+10 Happiness" },
@@ -129,6 +162,7 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState(null);
   const [petReaction, setPetReaction] = useState(null);
+  const [careNotice, setCareNotice] = useState(null);
   const [conversationIndex, setConversationIndex] = useState(0);
   const [caringAction, setCaringAction] = useState(null);
   const [showTutorial, setShowTutorial] = useState(false);
@@ -139,18 +173,54 @@ export default function Dashboard() {
   const [transactionDate, setTransactionDate] = useState(() => formatDateKey(new Date()));
   const [transactionType, setTransactionType] = useState("deposit");
   const [transactionCategory, setTransactionCategory] = useState("General");
+  const [customTransactionCategory, setCustomTransactionCategory] = useState("");
   const [transactionNote, setTransactionNote] = useState("");
+  const [quickSaveCategoryOptions, setQuickSaveCategoryOptions] = useState(defaultQuickSaveCategories);
+  const [categoryEditor, setCategoryEditor] = useState(null);
+  const [categoryDrafts, setCategoryDrafts] = useState({});
+  const [editingCategoryName, setEditingCategoryName] = useState(null);
+  const [savingCategoryChange, setSavingCategoryChange] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
   const [deletingExpiredGoal, setDeletingExpiredGoal] = useState(false);
   const [shopConfirmItem, setShopConfirmItem] = useState(null);
   const [buyingShopItemId, setBuyingShopItemId] = useState(null);
   const [shopNotice, setShopNotice] = useState(null);
+  const [goalCompletionNotice, setGoalCompletionNotice] = useState(null);
+  const [goalMilestoneNotice, setGoalMilestoneNotice] = useState(null);
+  const [achievementNotice, setAchievementNotice] = useState(null);
+  const [weeklySummary, setWeeklySummary] = useState(null);
   const fileInputRef = useRef(null);
   const { user, updateUser } = useAuth();
   const { language } = useLanguage();
   const navigate = useNavigate();
   const tutorial = tutorialContent[language] || tutorialContent.en;
   const activeTutorialStep = tutorial.steps[tutorialStep];
+
+  const syncCoinBalance = (coinBalance) => {
+    const nextCoins = Number(coinBalance);
+    if (!Number.isFinite(nextCoins)) return false;
+    updateUser({ coins: nextCoins });
+    setData((prev) => ({
+      ...prev,
+      user: {
+        ...prev.user,
+        coins: nextCoins,
+      },
+    }));
+    return true;
+  };
+
+  const setQuickSaveCategory = (category) => {
+    const nextCategory = category || "General";
+    if (quickSaveCategoryOptions.includes(nextCategory)) {
+      setTransactionCategory(nextCategory);
+      setCustomTransactionCategory("");
+      return;
+    }
+
+    setTransactionCategory("Custom");
+    setCustomTransactionCategory(nextCategory);
+  };
 
   const openTutorial = () => {
     setTutorialStep(0);
@@ -170,8 +240,8 @@ export default function Dashboard() {
     try {
       showToast("Scanning receipt via AI...", "success");
       const result = await realOCR(file);
-      setSaveAmount(result.total_price.toString());
-      setTransactionCategory(result.category || "Shopping");
+      setSaveAmount(formatAmountInput(result.total_price.toString()));
+      setQuickSaveCategory(result.category || "Shopping");
       setTransactionNote(result.shop_name || "Quick Save");
       setTransactionType("withdrawal"); // Receipts are usually expenses
       showToast(`Scanned! ¥${result.total_price} at ${result.shop_name}`);
@@ -225,6 +295,15 @@ export default function Dashboard() {
     day: "numeric",
     year: "numeric",
   });
+  const canSubmitQuickSave = parseAmountInput(saveAmount) > 0
+    && (transactionCategory !== "Custom" || customTransactionCategory.trim().length > 0);
+  const selectedQuickSaveCategory = transactionCategory === "Custom"
+    ? customTransactionCategory.trim()
+    : transactionCategory;
+  const editableQuickSaveCategory = selectedQuickSaveCategory || "General";
+  const categoryManagerOptions = quickSaveCategoryOptions.includes(editableQuickSaveCategory)
+    ? quickSaveCategoryOptions
+    : [...quickSaveCategoryOptions, editableQuickSaveCategory].filter(Boolean);
   const quickSaveOverlayStyle = {
     position: "fixed",
     inset: 0,
@@ -256,6 +335,64 @@ export default function Dashboard() {
     loadDashboard();
   }, []);
 
+  // Weekly summary: show once per week on first login of the week
+  useEffect(() => {
+    if (!data) return;
+    const prefs = JSON.parse(localStorage.getItem('notification_preferences') || '{}');
+    if (prefs.weekly_summary === false) return;
+
+    const weekKey = (() => {
+      const now = new Date();
+      const day = now.getDay();
+      const monday = new Date(now);
+      monday.setDate(now.getDate() - ((day + 6) % 7));
+      return `weekly_summary_${monday.toISOString().split('T')[0]}`;
+    })();
+    if (localStorage.getItem(weekKey)) return;
+    localStorage.setItem(weekKey, '1');
+
+    const sevenDaysAgo = new Date();
+    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+    const recentTx = (data.transactions || []).filter(tx => {
+      const d = new Date(tx.transaction_date || tx.date || '');
+      return d >= sevenDaysAgo;
+    });
+    const totalSaved = recentTx.filter(t => t.type === 'deposit').reduce((s, t) => s + Number(t.amount || 0), 0);
+    const totalSpent = recentTx.filter(t => t.type === 'withdrawal').reduce((s, t) => s + Number(t.amount || 0), 0);
+    const savingsRate = (totalSaved + totalSpent) > 0 ? (totalSaved / (totalSaved + totalSpent)) * 100 : 0;
+    const petEmoji = avatarTypes.find(a => a.id === data.activeTarget?.avatar_type)?.emoji || '🐾';
+    setWeeklySummary({
+      totalSaved,
+      totalSpent,
+      savingsRate,
+      petName: data.activeTarget?.avatar_name || 'Your Pet',
+      petEmoji,
+    });
+  }, [data]);
+
+  // Achievement unlock: check for newly unlocked achievements on data load
+  useEffect(() => {
+    if (!data?.achievements) return;
+    const prefs = JSON.parse(localStorage.getItem('notification_preferences') || '{}');
+    if (prefs.achievements === false) return;
+
+    const seenKey = 'achievements_seen';
+    const seen = JSON.parse(localStorage.getItem(seenKey) || '[]');
+    const newlyUnlocked = (data.achievements || []).find(a => a.is_unlocked && !seen.includes(a.id));
+    if (!newlyUnlocked) return;
+
+    const updatedSeen = [...seen, newlyUnlocked.id];
+    localStorage.setItem(seenKey, JSON.stringify(updatedSeen));
+    setAchievementNotice({
+      id: newlyUnlocked.id,
+      title: newlyUnlocked.title || newlyUnlocked.name || 'Achievement Unlocked',
+      description: newlyUnlocked.description || 'Great job reaching this milestone!',
+      icon: newlyUnlocked.icon || '🏆',
+      coins: Number(newlyUnlocked.coins_reward || newlyUnlocked.reward || 0),
+    });
+    playFanfareSound();
+  }, [data?.achievements]);
+
   useEffect(() => {
     if (!shopNotice) return undefined;
     const timer = setTimeout(() => setShopNotice(null), 3600);
@@ -264,9 +401,15 @@ export default function Dashboard() {
 
   const loadDashboard = async () => {
     try {
-      const dashboardRes = await dashboardApi.get();
+      const [dashboardRes, categoriesRes] = await Promise.all([
+        dashboardApi.get(),
+        txApi.listCategories().catch(() => ({ data: defaultQuickSaveCategories })),
+      ]);
 
       setData(dashboardRes.data);
+      if (Array.isArray(categoriesRes.data) && categoriesRes.data.length) {
+        setQuickSaveCategoryOptions(categoriesRes.data);
+      }
       setLoading(false);
     } catch (err) {
       showToast("Failed to load dashboard", "error");
@@ -279,7 +422,102 @@ export default function Dashboard() {
     setTimeout(() => setToast(null), 3000);
   };
 
+  const openCategoryEditor = () => {
+    setCategoryEditor({ open: true });
+    setEditingCategoryName(null);
+    setCategoryDrafts(
+      Object.fromEntries(categoryManagerOptions.map((category) => [category, category])),
+    );
+  };
+
+  const applyCategoryOptions = (categories) => {
+    if (Array.isArray(categories) && categories.length) {
+      setQuickSaveCategoryOptions(categories);
+    }
+  };
+
+  const startEditingQuickSaveCategory = (category) => {
+    setEditingCategoryName(category);
+    setCategoryDrafts((previous) => ({
+      ...previous,
+      [category]: previous[category] ?? category,
+    }));
+  };
+
+  const editQuickSaveCategory = async (category) => {
+    const currentCategory = category || "";
+    const nextCategory = String(categoryDrafts[currentCategory] ?? currentCategory).trim();
+    if (!currentCategory || !nextCategory) {
+      showToast("Category name is required", "error");
+      return;
+    }
+    if (nextCategory.length > 50) {
+      showToast("Category name must be 50 characters or less", "error");
+      return;
+    }
+
+    setSavingCategoryChange(true);
+    try {
+      const res = await txApi.renameCategory({
+        old_category: currentCategory,
+        new_category: nextCategory,
+      });
+      const nextCategories = Array.isArray(res.data?.categories) && res.data.categories.length
+        ? res.data.categories
+        : categoryManagerOptions.map((category) => (
+          category === currentCategory ? nextCategory : category
+        ));
+      applyCategoryOptions(nextCategories);
+      if (editableQuickSaveCategory === currentCategory) {
+        setTransactionCategory(nextCategory);
+        setCustomTransactionCategory("");
+      }
+      setEditingCategoryName(null);
+      setCategoryDrafts(Object.fromEntries(nextCategories.map((category) => [category, category])));
+      showToast("Category updated");
+      await loadDashboard();
+    } catch (err) {
+      showToast(err.message || "Failed to update category", "error");
+    } finally {
+      setSavingCategoryChange(false);
+    }
+  };
+
+  const deleteQuickSaveCategory = async (category) => {
+    const currentCategory = category || "";
+    if (!currentCategory) return;
+    if (currentCategory === "General") {
+      showToast("General category cannot be deleted", "error");
+      return;
+    }
+
+    setSavingCategoryChange(true);
+    try {
+      const res = await txApi.deleteCategory(currentCategory);
+      const nextCategories = Array.isArray(res.data?.categories) && res.data.categories.length
+        ? res.data.categories
+        : categoryManagerOptions.filter((category) => category !== currentCategory);
+      applyCategoryOptions(nextCategories);
+      if (editableQuickSaveCategory === currentCategory) {
+        setTransactionCategory("General");
+        setCustomTransactionCategory("");
+      }
+      setEditingCategoryName(null);
+      setCategoryDrafts(Object.fromEntries(nextCategories.map((category) => [category, category])));
+      showToast("Category deleted");
+      await loadDashboard();
+    } catch (err) {
+      showToast(err.message || "Failed to delete category", "error");
+    } finally {
+      setSavingCategoryChange(false);
+    }
+  };
+
   const handleShopPreviewClick = (item) => {
+    if (user?.isGuest) {
+      showToast("Guest Mode တွင် ဤလုပ်ဆောင်ချက်ကို အသုံးပြုရန် အကောင့်လိုအပ်ပါသည် (Account required)", "error");
+      return;
+    }
     if (item.owned) {
       showToast("You already own this item.");
       return;
@@ -339,24 +577,42 @@ export default function Dashboard() {
     setTimeout(() => setAnimatingPet(false), 1000);
   };
 
+  const showCareNotice = (type, actionTitle = "") => {
+    const isLimit = type === "limit";
+    setCareNotice({
+      type,
+      title: isLimit ? "You've reached your limit today" : "You've shown your pet affection",
+      message: isLimit
+        ? "Your pet has received all 3 care rewards for today. Come back tomorrow for more bonding."
+        : `${data?.activeTarget?.avatar_name || "Your pet"} felt loved from ${actionTitle.toLowerCase()} time.`,
+    });
+  };
+
   const handleTransaction = async (type, transactionAmount = "") => {
     if (!transactionAmount) return false;
-    const numAmount = parseFloat(transactionAmount);
+    const numAmount = parseAmountInput(transactionAmount);
     if (numAmount <= 0) return false;
+    const category = transactionCategory === "Custom"
+      ? customTransactionCategory.trim()
+      : transactionCategory;
+    if (!category) return false;
 
     try {
       const res = await txApi.create({
         target_id: type === "deposit" && data?.activeTarget ? data.activeTarget.id : null,
         amount: numAmount,
         type,
-        category: transactionCategory,
-        note: transactionNote ? `${transactionCategory} · ${transactionNote}` : `${transactionCategory} · ${
+        category,
+        note: transactionNote ? `${category} · ${transactionNote}` : `${category} · ${
           type === "deposit" ? "Daily savings" : "Expense deduction"
         }`,
         date: transactionDate,
       });
 
-      showPetReaction(res.data?.pet_reaction);
+      const completedGoal = type === "deposit" && data?.activeTarget && res.data.status === "completed";
+
+      if (!completedGoal) {
+        showPetReaction(res.data?.pet_reaction);
 
       setAnimatingPet(true);
       setTimeout(() => setAnimatingPet(false), 1000);
@@ -365,8 +621,13 @@ export default function Dashboard() {
           ? `Saved ¥${numAmount.toLocaleString()}! 🎉`
           : `Deducted ¥${numAmount.toLocaleString()}`,
       );
+      if (type === "deposit") playCoinSound();
+      }
 
       if (type === "deposit" && data?.activeTarget) {
+        const oldProgress = Number(data.activeTarget.progress || 0);
+        const newProgress = Number(res.data.progress || 0);
+
         setData((prev) => ({
           ...prev,
           activeTarget: {
@@ -382,11 +643,46 @@ export default function Dashboard() {
         }));
 
         if (res.data.status === "completed") {
-          showToast("🎉 Goal completed! You earned coins!");
-          const currentCoins = user?.coins || parseInt(JSON.parse(localStorage.getItem('user'))?.coins) || 0;
-          updateUser({
-            coins: currentCoins + Math.floor(data.activeTarget.target_amount / 100),
+          setPetReaction(null);
+          setGoalCompletionNotice({
+            goalName: data.activeTarget.name,
+            coinsEarned: Number(res.data?.coins_earned || 0),
           });
+          if (!syncCoinBalance(res.data?.coin_balance)) {
+            const coinsEarned = Number(
+              res.data?.coins_earned ?? Math.floor(Number(data.activeTarget.target_amount || 0) / 100),
+            );
+            updateUser((currentUser) => ({
+              ...currentUser,
+              coins: Number(currentUser?.coins || 0) + coinsEarned,
+            }));
+          }
+        } else {
+          const milestonePrefs = JSON.parse(localStorage.getItem('notification_preferences') || '{"milestones":true}');
+          if (milestonePrefs.milestones) {
+            const goalId = data.activeTarget.id;
+            const storageKey = `milestones_reached_${goalId}`;
+            const reached = JSON.parse(localStorage.getItem(storageKey) || '[]');
+            
+            let newlyReached = null;
+            if (newProgress >= 75 && oldProgress < 75 && !reached.includes(75)) {
+              newlyReached = 75;
+            } else if (newProgress >= 50 && oldProgress < 50 && !reached.includes(50)) {
+              newlyReached = 50;
+            } else if (newProgress >= 25 && oldProgress < 25 && !reached.includes(25)) {
+              newlyReached = 25;
+            }
+            
+            if (newlyReached) {
+              reached.push(newlyReached);
+              localStorage.setItem(storageKey, JSON.stringify(reached));
+              setGoalMilestoneNotice({
+                goalName: data.activeTarget.name,
+                milestone: newlyReached,
+                avatarName: data.activeTarget.avatar_name,
+              });
+            }
+          }
         }
       }
 
@@ -400,18 +696,22 @@ export default function Dashboard() {
 
   const handlePetSavingMission = async () => {
     if (!data?.activeTarget) return;
-    setSaveAmount(String(petSavingAmount));
+    setSaveAmount(formatAmountInput(String(petSavingAmount)));
     setTransactionDate(formatDateKey(new Date()));
     setTransactionType("deposit");
-    setTransactionCategory("Pet Saving");
+    setQuickSaveCategory("Pet Saving");
     setTransactionNote(`Daily mission for ${data.activeTarget.avatar_name || data.activeTarget.name}`);
     setShowSaveModal(true);
   };
 
   const handleCare = async (action) => {
+    if (user?.isGuest) {
+      showToast("Guest Mode တွင် ဤလုပ်ဆောင်ချက်ကို အသုံးပြုရန် အကောင့်လိုအပ်ပါသည် (Account required)", "error");
+      return;
+    }
     if (!data?.activeTarget || caringAction) return;
     if (careActionsRemaining <= 0) {
-      showToast("Daily care limit reached. Come back tomorrow.", "error");
+      showCareNotice("limit");
       return;
     }
     setCaringAction(action.id);
@@ -420,6 +720,7 @@ export default function Dashboard() {
         target_id: data.activeTarget.id,
         action: action.id,
       });
+      playCareSound();
       showPetReaction({
         emoji: action.icon,
         message: `${data.activeTarget.avatar_name} enjoyed ${action.title.toLowerCase()} time!`,
@@ -428,9 +729,9 @@ export default function Dashboard() {
       });
       const nextRemaining = Number(res.data?.care_actions_remaining ?? 0);
       if (nextRemaining <= 0) {
-        showToast(`${action.title} complete. Daily care limit reached.`);
+        showCareNotice("limit");
       } else {
-        showToast(`${action.title} complete. ${nextRemaining}/3 care rewards left today.`);
+        showCareNotice("affection", action.title);
       }
       setData((prev) => ({
         ...prev,
@@ -445,25 +746,39 @@ export default function Dashboard() {
       }));
       loadDashboard();
     } catch (err) {
-      showToast(err.message || "Care action failed", "error");
+      if ((err.message || "").toLowerCase().includes("limit")) {
+        showCareNotice("limit");
+      } else {
+        showToast(err.message || "Care action failed", "error");
+      }
     } finally {
       setCaringAction(null);
     }
   };
   const handleClaimDailyQuest = async (questId) => {
+    if (user?.isGuest) {
+      showToast("Guest Mode တွင် ဤလုပ်ဆောင်ချက်ကို အသုံးပြုရန် အကောင့်လိုအပ်ပါသည် (Account required)", "error");
+      return;
+    }
     try {
       const res = await dailyQuestApi.claim(questId);
       const coinsEarned = Number(res.data?.coins || 0);
+      const coinBalance = Number(res.data?.coin_balance);
       setData((prev) => ({
         ...prev,
         dailyQuests: res.data?.quests || prev.dailyQuests,
         user: {
           ...prev.user,
-          coins: Number(prev.user?.coins || 0) + coinsEarned,
+          coins: Number.isFinite(coinBalance)
+            ? coinBalance
+            : Number(prev.user?.coins || 0) + coinsEarned,
         },
       }));
-      updateUser({ coins: Number(user?.coins || 0) + coinsEarned });
-      showPetReaction(res.data?.pet_reaction);
+      if (!syncCoinBalance(coinBalance)) {
+        updateUser((currentUser) => ({
+          coins: Number(currentUser?.coins || 0) + coinsEarned,
+        }));
+      }
       showToast(`Daily quest complete! +${coinsEarned} coins`);
     } catch (err) {
       showToast(err.message || "Failed to claim daily quest", "error");
@@ -485,11 +800,16 @@ export default function Dashboard() {
   };
 
   const handleQuickSave = async () => {
+    if (user?.isGuest) {
+      showToast("Guest Mode တွင် ဤလုပ်ဆောင်ချက်ကို အသုံးပြုရန် အကောင့်လိုအပ်ပါသည် (Account required)", "error");
+      return;
+    }
     setShowSaveModal(true);
     setSaveAmount("");
     setTransactionDate(formatDateKey(new Date()));
     setTransactionType("withdrawal");
-    setTransactionCategory("General");
+    setQuickSaveCategory("General");
+    setTransactionNote("");
   };
 
   const submitQuickSave = async (e) => {
@@ -499,10 +819,15 @@ export default function Dashboard() {
       setShowSaveModal(false);
       setSaveAmount("");
       setTransactionNote("");
+      setQuickSaveCategory("General");
     }
   };
 
   const changeGoal = async (goalId) => {
+    if (user?.isGuest) {
+      showToast("Guest Mode တွင် ဤလုပ်ဆောင်ချက်ကို အသုံးပြုရန် အကောင့်လိုအပ်ပါသည် (Account required)", "error");
+      return;
+    }
     try {
       await userApi.setActiveTarget(goalId);
 
@@ -537,6 +862,48 @@ export default function Dashboard() {
       </AnimatePresence>
 
       <AnimatePresence>
+        {careNotice && (
+          <motion.div
+            className="care-notice-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setCareNotice(null)}
+          >
+            <motion.div
+              className={`care-notice ${careNotice.type}`}
+              initial={{ opacity: 0, y: 24, scale: 0.95 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 16, scale: 0.96 }}
+              transition={{ duration: 0.22 }}
+              onClick={(event) => event.stopPropagation()}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="care-notice-title"
+            >
+              <button
+                type="button"
+                className="care-notice-close"
+                onClick={() => setCareNotice(null)}
+                aria-label="Close care notification"
+              >
+                <X size={18} />
+              </button>
+              <Lottie animationData={catPlayingAnimation} loop className="care-notice-animation" />
+              <div className="care-notice-copy">
+                <span>{careNotice.type === "limit" ? "Daily care limit" : "Pet affection"}</span>
+                <h3 id="care-notice-title">{careNotice.title}</h3>
+                <p>{careNotice.message}</p>
+              </div>
+              <button type="button" className="care-notice-action" onClick={() => setCareNotice(null)}>
+                Got it
+              </button>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
         {shopNotice && (
           <motion.div
             className="shop-notification-backdrop"
@@ -566,6 +933,11 @@ export default function Dashboard() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      <GoalCompletionNotice notice={goalCompletionNotice} onClose={() => setGoalCompletionNotice(null)} />
+      <GoalMilestoneNotice notice={goalMilestoneNotice} onClose={() => setGoalMilestoneNotice(null)} />
+      <AchievementUnlockNotice achievement={achievementNotice} onClose={() => setAchievementNotice(null)} />
+      <WeeklySummaryNotice summary={weeklySummary} onClose={() => setWeeklySummary(null)} />
 
       <AnimatePresence>
         {shopConfirmItem && (
@@ -747,6 +1119,67 @@ export default function Dashboard() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Daily Saving Reminder Banner */}
+      {(() => {
+        const prefs = JSON.parse(localStorage.getItem('notification_preferences') || '{}');
+        if (prefs.daily_reminder === false) return null;
+        if (savedToday || !target) return null;
+        return (
+          <motion.div
+            className="notification-banner notification-banner-reminder"
+            initial={{ opacity: 0, y: -10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -10 }}
+          >
+            <span className="notification-banner-icon">🍲</span>
+            <div>
+              <div className="notification-banner-title">Daily Saving Reminder</div>
+              <div className="notification-banner-desc">
+                {target.avatar_name || 'Your pet'} is waiting! You haven't saved anything today.
+              </div>
+            </div>
+            <button
+              type="button"
+              className="notification-banner-cta"
+              onClick={() => { setShowSaveModal(true); setSaveAmount(''); setTransactionType('deposit'); setTransactionDate(formatDateKey(new Date())); }}
+            >
+              Save Now
+            </button>
+          </motion.div>
+        );
+      })()}
+
+      {/* Streak Alert Banner */}
+      {(() => {
+        const prefs = JSON.parse(localStorage.getItem('notification_preferences') || '{}');
+        if (prefs.streak_alerts === false) return null;
+        if (!target) return null;
+        const streakDays = Number(data?.user?.streak_days || 0);
+        if (streakDays < 2 || savedToday) return null;
+        return (
+          <motion.div
+            className="notification-banner notification-banner-streak"
+            initial={{ opacity: 0, y: -10 }}
+            animate={{ opacity: 1, y: 0 }}
+          >
+            <span className="notification-banner-icon">🔥</span>
+            <div>
+              <div className="notification-banner-title">Streak Alert — {streakDays} Days!</div>
+              <div className="notification-banner-desc">
+                Don't let your streak break! Save something today to keep the fire alive.
+              </div>
+            </div>
+            <button
+              type="button"
+              className="notification-banner-cta"
+              onClick={() => { playWarningSound(); setShowSaveModal(true); setSaveAmount(''); setTransactionType('deposit'); setTransactionDate(formatDateKey(new Date())); }}
+            >
+              Keep Streak!
+            </button>
+          </motion.div>
+        );
+      })()}
 
       <div className="page-header">
         <div className="page-title home-title-with-profile">
@@ -1122,10 +1555,10 @@ export default function Dashboard() {
                   </div>
 
                   <div
-                    className="grid grid-cols-3 gap-2 px-5 pt-5"
+                    className="grid grid-cols-2 gap-2 px-5 pt-5"
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                      gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
                       gap: 8,
                       padding: "20px 20px 0",
                     }}
@@ -1185,22 +1618,6 @@ export default function Dashboard() {
                       onClick={() => setTransactionType("withdrawal")}
                     >
                       Expense
-                    </button>
-                    <button
-                      type="button"
-                      className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-bold text-slate-300"
-                      style={{
-                        borderRadius: 12,
-                        border: "1px solid var(--border-color)",
-                        background: "var(--bg-secondary)",
-                        color: "var(--text-muted)",
-                        padding: "10px 12px",
-                        fontSize: 14,
-                        fontWeight: 700,
-                      }}
-                      disabled
-                    >
-                      Transfer
                     </button>
                   </div>
 
@@ -1294,11 +1711,8 @@ export default function Dashboard() {
                           ¥
                         </span>
                         <input
-                          type="number"
-                          min="1"
-                          max="9999999999999.99"
-                          step="0.01"
-                          inputMode="numeric"
+                          type="text"
+                          inputMode="decimal"
                           className="w-full border-0 bg-transparent text-xl font-bold text-slate-900 outline-none placeholder:text-slate-400"
                           style={{
                             width: "100%",
@@ -1310,7 +1724,7 @@ export default function Dashboard() {
                             color: "var(--text-primary)",
                           }}
                           value={saveAmount}
-                          onChange={(e) => setSaveAmount(e.target.value)}
+                          onChange={(e) => setSaveAmount(formatAmountInput(e.target.value))}
                           placeholder="0"
                           autoFocus
                         />
@@ -1318,34 +1732,59 @@ export default function Dashboard() {
                     </div>
 
                     <div className="space-y-2">
-                      <label
-                        className="text-sm font-bold text-slate-500"
-                        style={{
-                          fontSize: 14,
-                          fontWeight: 700,
-                          color: "#6b7280",
-                        }}
-                      >
-                        Category
-                      </label>
-                      <select
-                        className="form-input"
-                        style={{
-                          width: "100%",
-                          borderRadius: 16,
-                          background: "var(--bg-secondary)",
-                        }}
-                        value={transactionCategory}
-                        onChange={(e) => setTransactionCategory(e.target.value)}
-                      >
-                        <option value="General">General</option>
-                        <option value="Pet Saving">Pet Saving</option>
-                        <option value="Food">Food</option>
-                        <option value="Shopping">Shopping</option>
-                        <option value="Transport">Transport</option>
-                        <option value="Entertainment">Entertainment</option>
-                        <option value="Other">Other</option>
-                      </select>
+                      <div className="quick-save-category-header">
+                        <label
+                          className="text-sm font-bold text-slate-500"
+                          style={{
+                            fontSize: 14,
+                            fontWeight: 700,
+                            color: "#6b7280",
+                          }}
+                        >
+                          Category
+                        </label>
+                        <button
+                          type="button"
+                          className="quick-save-category-edit-button"
+                          onClick={openCategoryEditor}
+                          aria-label={`Edit ${editableQuickSaveCategory} category`}
+                        >
+                          <span aria-hidden="true">{"\u270F\uFE0F"}</span>
+                        </button>
+                      </div>
+                      <div className="quick-save-category-panel">
+                        <div className="quick-save-category-grid">
+                          {quickSaveCategoryOptions.map((category) => (
+                            <button
+                              key={category}
+                              type="button"
+                              className={`quick-save-category-chip${transactionCategory === category ? " active" : ""}`}
+                              onClick={() => setQuickSaveCategory(category)}
+                            >
+                              {category}
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            className={`quick-save-category-chip${transactionCategory === "Custom" ? " active" : ""}`}
+                            onClick={() => {
+                              setTransactionCategory("Custom");
+                              if (!customTransactionCategory) setCustomTransactionCategory("");
+                            }}
+                          >
+                            Custom
+                          </button>
+                        </div>
+                        {transactionCategory === "Custom" && (
+                          <input
+                            className="quick-save-custom-category"
+                            value={customTransactionCategory}
+                            onChange={(event) => setCustomTransactionCategory(event.target.value)}
+                            placeholder="Write your own category"
+                            maxLength={50}
+                          />
+                        )}
+                      </div>
                     </div>
 
                     <input
@@ -1404,7 +1843,7 @@ export default function Dashboard() {
                           fontSize: 15,
                           fontWeight: 700,
                         }}
-                        disabled={!saveAmount}
+                        disabled={!canSubmitQuickSave}
                       >
                         {transactionType === "withdrawal" ? "Use" : "Save"}
                       </button>
@@ -1427,6 +1866,107 @@ export default function Dashboard() {
                     </div>
                   </form>
                 </motion.div>
+                <AnimatePresence>
+                  {categoryEditor && (
+                    <motion.div
+                      className="quick-save-category-editor-backdrop"
+                      initial={{ opacity: 0 }}
+                      animate={{ opacity: 1 }}
+                      exit={{ opacity: 0 }}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setCategoryEditor(null);
+                      }}
+                      onWheel={(event) => {
+                        event.stopPropagation();
+                        if (event.target === event.currentTarget) {
+                          event.preventDefault();
+                        }
+                      }}
+                      onTouchMove={(event) => {
+                        event.stopPropagation();
+                        if (event.target === event.currentTarget) {
+                          event.preventDefault();
+                        }
+                      }}
+                    >
+                      <motion.div
+                        className="quick-save-category-editor"
+                        initial={{ scale: 0.94, y: 12 }}
+                        animate={{ scale: 1, y: 0 }}
+                        exit={{ scale: 0.94, y: 12 }}
+                        onClick={(event) => event.stopPropagation()}
+                        onWheel={(event) => event.stopPropagation()}
+                        onTouchMove={(event) => event.stopPropagation()}
+                      >
+                        <div className="quick-save-category-editor-top">
+                          <div>
+                            <span>Manage categories</span>
+                            <strong>All categories</strong>
+                          </div>
+                          <button
+                            type="button"
+                            className="quick-save-category-editor-close"
+                            onClick={() => setCategoryEditor(null)}
+                            aria-label="Close category editor"
+                          >
+                            <X size={18} />
+                          </button>
+                        </div>
+                        <div className="quick-save-category-editor-list">
+                          {categoryManagerOptions.map((category) => {
+                            const isEditing = editingCategoryName === category;
+                            return (
+                              <div className="quick-save-category-editor-row" key={category}>
+                                <div className="quick-save-category-editor-name">
+                                  {isEditing ? (
+                                    <input
+                                      className="quick-save-category-editor-input"
+                                      value={categoryDrafts[category] ?? category}
+                                      onChange={(event) => {
+                                        const value = event.target.value;
+                                        setCategoryDrafts((previous) => ({
+                                          ...previous,
+                                          [category]: value,
+                                        }));
+                                      }}
+                                      maxLength={50}
+                                      autoFocus
+                                    />
+                                  ) : (
+                                    <span>{category}</span>
+                                  )}
+                                </div>
+                                <div className="quick-save-category-editor-actions">
+                                  <button
+                                    type="button"
+                                    className="quick-save-category-editor-edit"
+                                    onClick={() => (
+                                      isEditing
+                                        ? editQuickSaveCategory(category)
+                                        : startEditingQuickSaveCategory(category)
+                                    )}
+                                    disabled={savingCategoryChange}
+                                  >
+                                    {isEditing ? "Save" : "Edit"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="quick-save-category-editor-delete"
+                                    onClick={() => deleteQuickSaveCategory(category)}
+                                    disabled={savingCategoryChange || category === "General"}
+                                  >
+                                    Delete
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </motion.div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
               </motion.div>
             )}
           </AnimatePresence>
