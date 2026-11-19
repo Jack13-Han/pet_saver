@@ -46,6 +46,8 @@ set_exception_handler(function($exception) {
 require_once 'config.php';
 
 const MAX_MONEY_AMOUNT = 9999999999999.99;
+// Base64 adds roughly 33% to the HTTP body, which must stay below PHP's 8 MB post_max_size.
+const MAX_RECEIPT_IMAGE_BYTES = 5 * 1024 * 1024;
 const CARE_DAILY_LIMIT = 3;
 const STARTER_AVATAR_TYPES = ['dog', 'cat'];
 const AVATAR_UNLOCKS = [
@@ -1811,9 +1813,23 @@ function scanReceiptWithGemini($image, $mimeType)
         $mimeType = 'image/jpeg';
     }
 
-    if (!preg_match('/^image\/(jpeg|png|webp|heic|heif)$/', $mimeType)) {
+    if (!preg_match('/^image\/(jpeg|png|webp)$/', $mimeType)) {
         errorResponse('Unsupported receipt image type');
     }
+
+    if (!is_string($image) || $image === '') {
+        errorResponse('Receipt image is required');
+    }
+
+    $imageBytes = base64_decode($image, true);
+    if ($imageBytes === false) {
+        errorResponse('Receipt image data is invalid');
+    }
+
+    if (strlen($imageBytes) === 0 || strlen($imageBytes) > MAX_RECEIPT_IMAGE_BYTES) {
+        errorResponse('Receipt images must be between 1 byte and 5 MB');
+    }
+    unset($imageBytes);
 
     $prompt = "Analyze this receipt image and return strict JSON only. "
         . "Extract the official store name, final total paid amount, and transaction date. "

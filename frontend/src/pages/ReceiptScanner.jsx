@@ -4,18 +4,48 @@ import { Upload, ScanLine, Check, X, Sparkles, FileText, Store, DollarSign, Cale
 import { receipts as receiptApi, targets as targetApi } from '../api.js'
 import { useAuth } from '../context/AuthContext.jsx'
 
+// Base64 adds roughly 33% to the upload. Keep the raw image below PHP's 8 MB request limit.
+const MAX_RECEIPT_IMAGE_BYTES = 5 * 1024 * 1024
+const SUPPORTED_RECEIPT_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp'])
+
+const validateReceiptFile = (file) => {
+  if (!file || !SUPPORTED_RECEIPT_TYPES.has(file.type)) {
+    throw new Error('Choose a JPG, PNG, or WebP receipt image.')
+  }
+
+  if (file.size === 0) {
+    throw new Error('The selected receipt image is empty.')
+  }
+
+  if (file.size > MAX_RECEIPT_IMAGE_BYTES) {
+    throw new Error('Receipt images must be 5 MB or smaller.')
+  }
+}
+
 // Convert the receipt image into the base64 shape expected by the backend scanner.
 const fileToGenerativePart = async (file) => {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onloadend = () => {
+      if (reader.error || typeof reader.result !== 'string') {
+        reject(new Error('The receipt image could not be read. Please try another file.'))
+        return
+      }
+
+      const data = reader.result.split(',')[1]
+      if (!data) {
+        reject(new Error('The receipt image did not contain usable image data.'))
+        return
+      }
+
       resolve({
         inlineData: {
-          data: reader.result.split(',')[1],
+          data,
           mimeType: file.type
         },
       });
     };
+    reader.onerror = () => reject(new Error('The receipt image could not be read. Please try another file.'))
     reader.readAsDataURL(file);
   });
 };
@@ -24,6 +54,7 @@ const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 export const realOCR = async (file) => {
   const today = new Date().toISOString().split('T')[0];
+  validateReceiptFile(file)
   const imagePart = await fileToGenerativePart(file);
 
   // Exponential Backoff Retry mechanism (up to 3 attempts) if server is overloaded
@@ -114,14 +145,14 @@ export default function ReceiptScanner() {
   const handleFile = useCallback(async (file) => {
     if (!file) return
 
-    const reader = new FileReader()
-    reader.onload = (e) => setImage(e.target.result)
-    reader.readAsDataURL(file)
-
     setScanning(true)
     setResult(null)
 
     try {
+      validateReceiptFile(file)
+      const reader = new FileReader()
+      reader.onload = (e) => setImage(e.target.result)
+      reader.readAsDataURL(file)
       const ocrResult = await realOCR(file)
       setResult(ocrResult)
     } catch (err) {
@@ -146,7 +177,7 @@ export default function ReceiptScanner() {
     setDragOver(false)
 
     const file = e.dataTransfer.files[0]
-    if (file && file.type.startsWith('image/')) {
+    if (file) {
       handleFile(file)
     }
   }, [handleFile])
@@ -235,7 +266,7 @@ export default function ReceiptScanner() {
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/*"
+                accept="image/jpeg,image/png,image/webp"
                 capture="environment"
                 style={{ display: 'none' }}
                 onChange={(e) => {
